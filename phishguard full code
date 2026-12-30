@@ -1,0 +1,2781 @@
+# PhishGuard — Phishing URL Risk Analyzer
+
+Full source code in a single file. Project: AIR-PS01 (React + Node.js + Supabase/PostgreSQL).
+
+## How to run
+
+```bash
+# 1. Recreate this folder structure from the sections below:
+#    phishguard/frontend/...        (React dashboard)
+#    phishguard/frontend/backend/.. (Node.js API)
+#    (or split backend/ out beside frontend/ — both layouts work)
+
+# 2. Backend
+cd phishguard/frontend/backend
+npm install
+npm start                      # API on http://localhost:5000
+
+# 3. Frontend (new terminal)
+cd phishguard/frontend
+npm install
+npm run dev                    # Dashboard on http://localhost:3000
+
+# 4. (Optional) Supabase PostgreSQL:
+#    - Run schema.sql in the Supabase SQL Editor
+#    - Copy .env.example to .env and fill in SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY
+#    - Restart the backend
+```
+
+---
+
+## Backend — package.json
+
+File: `frontend\backend\package.json`
+
+````json
+{
+  "name": "phishguard-backend",
+  "private": true,
+  "version": "2.0.0",
+  "type": "module",
+  "scripts": {
+    "start": "node --env-file-if-exists=.env server.js",
+    "dev": "node --env-file-if-exists=.env --watch server.js"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.47.10",
+    "cors": "^2.8.5",
+    "express": "^4.21.2"
+  }
+}
+````
+
+---
+
+## Backend — server.js (Express API, auth routes, protected analysis & history)
+
+File: `frontend\backend\server.js`
+
+````javascript
+import cors from "cors";
+import express from "express";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { analyzeUrl } from "./src/analyzer.js";
+import {
+  clearAnalyses,
+  listAnalyses,
+  removeAnalysis,
+  saveAnalysis,
+  usingSupabaseDb,
+} from "./src/db.js";
+import {
+  destroySession,
+  loginUser,
+  registerUser,
+  verifyToken,
+} from "./src/auth.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PORT = process.env.PORT || 5000;
+
+const app = express();
+app.use(cors());
+app.use(express.json());
+
+function extractToken(req) {
+  const header = req.headers.authorization || "";
+  return header.startsWith("Bearer ") ? header.slice(7) : null;
+}
+
+/** Protects every dashboard route: a valid Bearer token is mandatory. */
+async function requireAuth(req, res, next) {
+  const token = extractToken(req);
+  if (!token) {
+    return res.status(401).json({ error: "Authentication required. Please log in." });
+  }
+  const user = await verifyToken(token);
+  if (!user) {
+    return res.status(401).json({ error: "Your session has expired. Please log in again." });
+  }
+  req.user = user;
+  req.token = token;
+  next();
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4 — Secure authentication
+// ---------------------------------------------------------------------------
+app.post("/api/auth/register", async (req, res) => {
+  try {
+    const { email, password } = req.body || {};
+    const result = await registerUser(email, password);
+    return res.json(result);
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+});
+
+app.post("/api/auth/login", async (req, res) => {
+  try {
+    const { email, password } = req.body || {};
+    const result = await loginUser(email, password);
+    return res.json(result);
+  } catch (err) {
+    return res.status(401).json({ error: err.message });
+  }
+});
+
+app.get("/api/auth/me", requireAuth, (req, res) => {
+  return res.json({ id: req.user.id, email: req.user.email });
+});
+
+app.post("/api/auth/logout", (req, res) => {
+  destroySession(extractToken(req));
+  return res.json({ ok: true });
+});
+
+app.get("/api/health", (req, res) => {
+  return res.json({
+    ok: true,
+    database: usingSupabaseDb ? "supabase-postgresql" : "local-file",
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Phase 2 — URL analysis API (authenticated)
+// ---------------------------------------------------------------------------
+app.post("/api/analyze", requireAuth, async (req, res) => {
+  const raw = (req.body?.url || "").trim();
+
+  if (!raw) {
+    return res.status(400).json({ error: "Please provide a URL to analyze." });
+  }
+
+  let normalized;
+  try {
+    const candidate = /^https?:\/\//i.test(raw) ? raw : "http://" + raw;
+    normalized = new URL(candidate).href;
+  } catch {
+    return res.status(400).json({ error: "Invalid URL format." });
+  }
+
+  try {
+    const result = analyzeUrl(normalized);
+    const entry = await saveAnalysis(result, req.user.id); // Phase 3 — persisted per user
+    return res.json(entry);
+  } catch (err) {
+    console.error("Analysis failed:", err);
+    return res.status(500).json({ error: "Analysis failed on the server." });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Phase 3 — History is restricted to the authenticated user
+// ---------------------------------------------------------------------------
+app.get("/api/history", requireAuth, async (req, res) => {
+  try {
+    return res.json(await listAnalyses(req.user.id));
+  } catch (err) {
+    console.error("Failed to read history:", err);
+    return res.status(500).json({ error: "Failed to load history." });
+  }
+});
+
+app.delete("/api/history", requireAuth, async (req, res) => {
+  try {
+    await clearAnalyses(req.user.id);
+    return res.json({ ok: true });
+  } catch (err) {
+    console.error("Failed to clear history:", err);
+    return res.status(500).json({ error: "Failed to clear history." });
+  }
+});
+
+app.delete("/api/history/:id", requireAuth, async (req, res) => {
+  try {
+    const removed = await removeAnalysis(req.params.id, req.user.id);
+    if (!removed) {
+      return res.status(404).json({ error: "History entry not found." });
+    }
+    return res.json({ ok: true });
+  } catch (err) {
+    console.error("Failed to delete entry:", err);
+    return res.status(500).json({ error: "Failed to delete history entry." });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Serve the built React frontend when it exists (production mode).
+// ---------------------------------------------------------------------------
+// Works whether backend sits beside frontend/ or inside frontend/
+const distDir = [path.join(__dirname, "..", "dist"), path.join(__dirname, "..", "frontend", "dist")]
+  .find((dir) => fs.existsSync(dir));
+if (distDir) {
+  app.use(express.static(distDir));
+  app.use((req, res, next) => {
+    if (req.method === "GET" && !req.path.startsWith("/api/")) {
+      return res.sendFile(path.join(distDir, "index.html"));
+    }
+    next();
+  });
+}
+
+app.use("/api", (req, res) => res.status(404).json({ error: "Unknown API route." }));
+
+app.listen(PORT, () => {
+  console.log("PhishGuard backend running at http://localhost:" + PORT);
+  console.log("  Auth:    " + (usingSupabaseDb || process.env.SUPABASE_URL ? "checking Supabase…" : "local file mode"));
+  console.log("  Database:" + (usingSupabaseDb ? " Supabase PostgreSQL" : " local JSON files (add .env for Supabase)"));
+  console.log("  POST /api/auth/register|login, GET /api/auth/me, POST /api/auth/logout");
+  console.log("  POST /api/analyze (protected), GET/DELETE /api/history (per user)");
+});
+````
+
+---
+
+## Backend — src/analyzer.js (heuristic analysis engine: 16 checks + recommendations)
+
+File: `frontend\backend\src\analyzer.js`
+
+````javascript
+// ---------------------------------------------------------------------------
+// PhishGuard heuristic analysis engine.
+//
+// Every check below is computed from the actual URL — its protocol, host,
+// path, characters and structure. No random values, no hardcoded scores:
+// the risk score is simply the sum of the weights of every characteristic
+// actually detected, clamped to 0-100.
+// ---------------------------------------------------------------------------
+
+import { isIP } from "node:net";
+
+// Top-level domains with a high share of phishing registrations.
+const SUSPICIOUS_TLDS = new Set([
+  "tk", "ml", "ga", "cf", "gq", "xyz", "top", "buzz", "zip", "mov",
+  "work", "click", "link", "fit", "rest", "review", "country", "kim",
+  "loan", "date", "racing", "download", "cdn", "icu", "cam", "quest",
+]);
+
+// Well-known brands phishers impersonate, mapped to their official domains.
+const BRAND_DOMAINS = {
+  paypal: "paypal.com",
+  apple: "apple.com",
+  icloud: "icloud.com",
+  microsoft: "microsoft.com",
+  office365: "office.com",
+  outlook: "outlook.com",
+  google: "google.com",
+  gmail: "gmail.com",
+  amazon: "amazon.com",
+  netflix: "netflix.com",
+  facebook: "facebook.com",
+  instagram: "instagram.com",
+  whatsapp: "whatsapp.com",
+  linkedin: "linkedin.com",
+  twitter: "twitter.com",
+  chase: "chase.com",
+  wellsfargo: "wellsfargo.com",
+  bankofamerica: "bankofamerica.com",
+  hsbc: "hsbc.com",
+  coinbase: "coinbase.com",
+  binance: "binance.com",
+  steam: "steampowered.com",
+  dropbox: "dropbox.com",
+  adobe: "adobe.com",
+  dhl: "dhl.com",
+  fedex: "fedex.com",
+  ups: "ups.com",
+  usps: "usps.com",
+};
+
+// Popular URL shorteners — they hide the real destination.
+const SHORTENER_DOMAINS = new Set([
+  "bit.ly", "tinyurl.com", "t.co", "goo.gl", "is.gd", "cutt.ly",
+  "rb.gy", "shorturl.at", "rebrand.ly", "tiny.cc", "ow.ly", "buff.ly",
+  "bl.ink", "s.id", "lnkd.in",
+]);
+
+// Lure keywords phishers place in hostnames to look trustworthy.
+const LURE_KEYWORDS = [
+  "login", "log-in", "signin", "sign-in", "verify", "verification",
+  "secure", "security", "account", "update", "confirm", "banking",
+  "password", "credential", "wallet", "invoice", "payment", "alert",
+  "suspended", "limited", "unlock", "recover", "webscr",
+];
+
+const NON_STANDARD_PORTS = new Set(["80", "443", "8080", "8443"]);
+
+function detect(url) {
+  const characteristics = [];
+  const add = (id, title, description, points, severity) =>
+    characteristics.push({ id, title, description, points, severity });
+
+  const fullUrl = url.href;
+  const host = url.hostname.toLowerCase();
+  const labels = host.split(".");
+  const tld = labels.length > 1 ? labels[labels.length - 1] : "";
+  // Registrable domain ≈ last two labels (covers common cases like co.uk poorly,
+  // but is a reasonable heuristic without a full PSL).
+  const registrable = labels.slice(-2).join(".");
+  const subdomainLabels = labels.slice(0, -2);
+
+  // 1. Raw IP address instead of a domain name.
+  if (isIP(host)) {
+    add(
+      "ip-host",
+      "Raw IP address host",
+      "The URL points to a bare IP address instead of a named domain, a common tactic to hide the server's identity.",
+      25,
+      "high"
+    );
+  }
+
+  // 2. No HTTPS — data would travel unencrypted.
+  if (url.protocol === "http:") {
+    add(
+      "no-https",
+      "Insecure HTTP connection",
+      "The URL uses HTTP instead of HTTPS, so any credentials entered could be intercepted. Most legitimate sites enforce HTTPS.",
+      15,
+      "medium"
+    );
+  }
+
+  // 3. Embedded credentials (user:pass@ or any userinfo before @).
+  if (url.username || url.password) {
+    add(
+      "embedded-credentials",
+      "Credentials embedded in URL",
+      "The URL contains a \"@\" with user information before the host, which redirects you somewhere other than the visible domain.",
+      20,
+      "high"
+    );
+  }
+
+  // 4. Punycode / homograph domain (e.g. xn--pple-43d.com mimicking apple.com).
+  if (labels.some((label) => label.startsWith("xn--"))) {
+    add(
+      "punycode-host",
+      "Punycode (homograph) domain",
+      "The domain uses punycode encoding, which can render look-alike international characters — a classic brand-impersonation trick.",
+      15,
+      "high"
+    );
+  }
+
+  // 5. Suspicious top-level domain.
+  if (SUSPICIOUS_TLDS.has(tld)) {
+    add(
+      "suspicious-tld",
+      "Suspicious top-level domain",
+      "The `." + tld + "` TLD is cheap to register and disproportionately used for phishing campaigns.",
+      15,
+      "medium"
+    );
+  }
+
+  // 6. Brand impersonation: a known brand appears in the host, but the
+  //    registrable domain is not that brand's official domain.
+  //    Common leetspeak substitutions are normalized first (paypa1 -> paypal).
+  const deLeet = (s) =>
+    s.replace(/1/g, "l").replace(/0/g, "o").replace(/3/g, "e").replace(/5/g, "s").replace(/@/g, "a");
+  const deLeetedHost = deLeet(host);
+
+  for (const [brand, official] of Object.entries(BRAND_DOMAINS)) {
+    const mentionsBrand = host.includes(brand) || deLeetedHost.includes(brand);
+    const isOfficialSite = registrable === official || host.endsWith("." + official);
+    if (mentionsBrand && !isOfficialSite) {
+      add(
+        "brand-impersonation",
+        "Possible brand impersonation (" + brand + ")",
+        "The hostname references \"" + brand + "\" but the actual domain is \"" + registrable + "\", not the official \"" + official + "\". Phishers rely on exactly this confusion.",
+        25,
+        "high"
+      );
+      break; // one impersonation finding is enough
+    }
+  }
+
+  // 7. Lure keywords in the hostname.
+  const keyword = LURE_KEYWORDS.find((word) => host.includes(word));
+  if (keyword) {
+    add(
+      "lure-keyword",
+      "Urgency / trust keyword in domain",
+      "The hostname contains the keyword \"" + keyword + "\", frequently planted in phishing URLs to push users toward fake login or verification pages.",
+      15,
+      "medium"
+    );
+  }
+
+  // 8. URL shortener.
+  if (SHORTENER_DOMAINS.has(registrable)) {
+    add(
+      "url-shortener",
+      "URL shortener",
+      "A shortened URL hides the real destination, which is often exploited to deliver phishing links.",
+      10,
+      "medium"
+    );
+  }
+
+  // 9. Deeply nested subdomains (host smuggling, e.g. secure.paypal.com.evil.tk).
+  if (subdomainLabels.length >= 3) {
+    add(
+      "many-subdomains",
+      "Excessive subdomains",
+      "The host has " + subdomainLabels.length + " subdomain levels. Long subdomain chains are used to bury the real domain and fake trust.",
+      10,
+      "medium"
+    );
+  }
+
+  // 10. Multiple hyphens in the registrable domain.
+  const hyphens = (registrable.match(/-/g) || []).length;
+  if (hyphens >= 2) {
+    add(
+      "many-hyphens",
+      "Multiple hyphens in domain",
+      "The domain contains " + hyphens + " hyphens. Attackers chain hyphenated words (e.g. secure-login-paypal) to imitate real brands.",
+      8,
+      "low"
+    );
+  }
+
+  // 11. Digit-heavy domain.
+  const digits = (registrable.match(/\d/g) || []).length;
+  if (digits >= 4) {
+    add(
+      "digit-heavy-domain",
+      "Digit-heavy domain name",
+      "The domain contains " + digits + " digits, a pattern commonly found in auto-generated phishing domains.",
+      6,
+      "low"
+    );
+  }
+
+  // 12. Unusually long URL.
+  if (fullUrl.length > 100) {
+    add(
+      "very-long-url",
+      "Unusually long URL",
+      "The URL is " + fullUrl.length + " characters long. Very long URLs hide the true destination beyond what a browser address bar shows.",
+      12,
+      "medium"
+    );
+  } else if (fullUrl.length > 75) {
+    add(
+      "long-url",
+      "Long URL",
+      "The URL is " + fullUrl.length + " characters long, long enough to obscure its real target from a casual glance.",
+      8,
+      "low"
+    );
+  }
+
+  // 13. Heavy percent-encoding, which obscures the real path.
+  const encoded = (fullUrl.match(/%[0-9a-f]{2}/gi) || []).length;
+  if (encoded >= 3) {
+    add(
+      "heavy-encoding",
+      "Heavy percent-encoding",
+      "The URL contains " + encoded + " encoded character sequences, which can be used to disguise the actual destination or payload.",
+      8,
+      "low"
+    );
+  }
+
+  // 14. Non-standard port.
+  if (url.port && !NON_STANDARD_PORTS.has(url.port)) {
+    add(
+      "non-standard-port",
+      "Non-standard port",
+      "The URL connects on port " + url.port + " instead of the standard 80/443, which can indicate an ad-hoc phishing server.",
+      5,
+      "low"
+    );
+  }
+
+  // 15. Executable or archive file in the path — common malware delivery.
+  if (/\.(exe|scr|bat|cmd|msi|apk|jar|vbs|zip|rar|7z)([?#]|$)/i.test(url.pathname)) {
+    add(
+      "suspicious-file",
+      "Executable / archive download",
+      "The path points to an executable or archive file, a frequent malware and payload delivery pattern in phishing links.",
+      15,
+      "medium"
+    );
+  }
+
+  // 16. Excessive path depth.
+  const segments = url.pathname.split("/").filter(Boolean);
+  if (segments.length >= 5) {
+    add(
+      "deep-path",
+      "Deeply nested path",
+      "The path has " + segments.length + " segments. Deeply nested paths are used to pad URLs and hide the real endpoint.",
+      5,
+      "low"
+    );
+  }
+
+  // Sort by impact so the most damaging findings appear first in the UI.
+  characteristics.sort((a, b) => b.points - a.points);
+  return characteristics;
+}
+
+/**
+ * Analyze a normalized absolute URL.
+ * Returns { url, riskScore, riskLevel, characteristics, analyzedAt }.
+ */
+export function analyzeUrl(normalizedUrl) {
+  const url = new URL(normalizedUrl);
+  const characteristics = detect(url);
+
+  const riskScore = Math.min(
+    100,
+    characteristics.reduce((sum, characteristic) => sum + characteristic.points, 0)
+  );
+
+  const riskLevel = riskScore >= 70 ? "high" : riskScore >= 40 ? "medium" : "low";
+
+  const recommendations = buildRecommendations(riskLevel, characteristics);
+
+  return {
+    url: url.href,
+    riskScore,
+    riskLevel,
+    characteristics,
+    recommendations,
+    analyzedAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * Turn the detected characteristics into concrete, human-readable advice.
+ */
+function buildRecommendations(riskLevel, characteristics) {
+  const recs = [];
+  const ids = new Set(characteristics.map((c) => c.id));
+
+  if (riskLevel === "high") {
+    recs.push("Do not visit this URL, and never enter credentials or personal information on it.");
+  } else if (riskLevel === "medium") {
+    recs.push("Proceed with caution — verify the domain character by character before trusting this page.");
+  } else {
+    recs.push("No major red flags were found. Still, only submit sensitive data on sites you trust.");
+  }
+
+  if (ids.has("no-https")) {
+    recs.push("Avoid submitting any form data — this connection is not encrypted.");
+  }
+  if (ids.has("brand-impersonation")) {
+    recs.push("Do not follow this link; type the official website address manually into your browser instead.");
+  }
+  if (ids.has("url-shortener")) {
+    recs.push("Expand the shortened link first to inspect its real destination.");
+  }
+  if (ids.has("ip-host") || ids.has("punycode-host")) {
+    recs.push("Check the domain with a WHOIS lookup — recently registered or look-alike domains are often malicious.");
+  }
+  if (ids.has("suspicious-file")) {
+    recs.push("Do not download or open any files offered by this link.");
+  }
+
+  recs.push("Report suspected phishing to your email provider or IT security team.");
+  return recs.slice(0, 7);
+}
+````
+
+---
+
+## Backend — src/auth.js (Supabase Auth + local fallback)
+
+File: `frontend\backend\src\auth.js`
+
+````javascript
+// ---------------------------------------------------------------------------
+// Authentication — Supabase Auth (preferred) with a local file-based fallback
+// so the app still runs before Supabase credentials are configured.
+//
+// Supabase mode:  uses supabase.auth.signUp / signInWithPassword and verifies
+//                 the user's JWT on every protected request.
+// Local mode:     stores users (scrypt-hashed passwords) and server-side
+//                 sessions in data/users.json and data/sessions.json.
+// ---------------------------------------------------------------------------
+
+import { createClient } from "@supabase/supabase-js";
+import { randomBytes, randomUUID, scryptSync, timingSafeEqual } from "node:crypto";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DATA_DIR = path.join(__dirname, "..", "data");
+const USERS_FILE = path.join(DATA_DIR, "users.json");
+const SESSIONS_FILE = path.join(DATA_DIR, "sessions.json");
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+
+const supabase =
+  process.env.SUPABASE_URL && process.env.SUPABASE_ANON_KEY
+    ? createClient(process.env.SUPABASE_URL, process.env.SUPABASE_ANON_KEY, {
+        auth: { autoRefreshToken: false, persistSession: false },
+      })
+    : null;
+
+export const usingSupabaseAuth = Boolean(supabase);
+
+// ---------- local file helpers ----------
+async function readJson(file, fallback) {
+  try {
+    return JSON.parse(await readFile(file, "utf8"));
+  } catch {
+    return fallback;
+  }
+}
+
+async function writeJson(file, data) {
+  await mkdir(DATA_DIR, { recursive: true });
+  await writeFile(file, JSON.stringify(data, null, 2), "utf8");
+}
+
+function hashPassword(password, salt) {
+  return scryptSync(password, salt, 64).toString("hex");
+}
+
+function validateInput(email, password) {
+  const normalized = (email || "").trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalized)) {
+    throw new Error("Please enter a valid email address.");
+  }
+  if (!password || password.length < 6) {
+    throw new Error("Password must be at least 6 characters long.");
+  }
+  return normalized;
+}
+
+async function createLocalSession(userId, email) {
+  const sessions = await readJson(SESSIONS_FILE, {});
+  const token = randomBytes(32).toString("hex");
+  sessions[token] = { userId, email, expiresAt: Date.now() + SESSION_TTL_MS };
+  await writeJson(SESSIONS_FILE, sessions);
+  return { token, user: { id: userId, email } };
+}
+
+// ---------- public API ----------
+export async function registerUser(email, password) {
+  const normalized = validateInput(email, password);
+
+  if (supabase) {
+    const { data, error } = await supabase.auth.signUp({ email: normalized, password });
+    if (error) throw new Error(error.message);
+    if (!data.session) return { needsConfirmation: true };
+    return { token: data.session.access_token, user: { id: data.user.id, email: normalized } };
+  }
+
+  const users = await readJson(USERS_FILE, {});
+  if (users[normalized]) throw new Error("An account with this email already exists.");
+  const id = randomUUID();
+  const salt = randomBytes(16).toString("hex");
+  users[normalized] = {
+    id,
+    salt,
+    passwordHash: hashPassword(password, salt),
+    createdAt: new Date().toISOString(),
+  };
+  await writeJson(USERS_FILE, users);
+  return createLocalSession(id, normalized);
+}
+
+export async function loginUser(email, password) {
+  const normalized = (email || "").trim().toLowerCase();
+
+  if (supabase) {
+    const { data, error } = await supabase.auth.signInWithPassword({
+      email: normalized,
+      password: password || "",
+    });
+    if (error) throw new Error(error.message);
+    return { token: data.session.access_token, user: { id: data.user.id, email: normalized } };
+  }
+
+  const users = await readJson(USERS_FILE, {});
+  const record = users[normalized];
+  if (!record) throw new Error("Invalid email or password.");
+  const attempted = Buffer.from(hashPassword(password || "", record.salt), "hex");
+  const stored = Buffer.from(record.passwordHash, "hex");
+  if (attempted.length !== stored.length || !timingSafeEqual(attempted, stored)) {
+    throw new Error("Invalid email or password.");
+  }
+  return createLocalSession(record.id, normalized);
+}
+
+/** Verify a Bearer token. Returns { id, email } or null. */
+export async function verifyToken(token) {
+  if (!token) return null;
+
+  if (supabase) {
+    const { data, error } = await supabase.auth.getUser(token);
+    if (error || !data?.user) return null;
+    return { id: data.user.id, email: data.user.email };
+  }
+
+  const sessions = await readJson(SESSIONS_FILE, {});
+  const session = sessions[token];
+  if (!session || session.expiresAt < Date.now()) return null;
+  return { id: session.userId, email: session.email };
+}
+
+export async function destroySession(token) {
+  if (!token) return;
+  if (supabase) return; // Supabase JWTs are discarded client-side
+  const sessions = await readJson(SESSIONS_FILE, {});
+  if (sessions[token]) {
+    delete sessions[token];
+    await writeJson(SESSIONS_FILE, sessions);
+  }
+}
+````
+
+---
+
+## Backend — src/db.js (Supabase PostgreSQL + local fallback)
+
+File: `frontend\backend\src\db.js`
+
+````javascript
+// ---------------------------------------------------------------------------
+// Persistence layer for URL_Analysis records.
+//
+// Supabase mode:  stores rows in the public.url_analysis PostgreSQL table
+//                 (see schema.sql) scoped to the authenticated user_id.
+// Local mode:     falls back to a per-user JSON store in data/analyses.json
+//                 so the app works before Supabase is configured.
+// ---------------------------------------------------------------------------
+
+import { createClient } from "@supabase/supabase-js";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DATA_DIR = path.join(__dirname, "..", "data");
+const STORE_FILE = path.join(DATA_DIR, "analyses.json");
+
+const supabase =
+  process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY
+    ? createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY)
+    : null;
+
+export const usingSupabaseDb = Boolean(supabase);
+
+// ---------- local file helpers ----------
+async function readStore() {
+  try {
+    const list = JSON.parse(await readFile(STORE_FILE, "utf8"));
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return [];
+  }
+}
+
+async function writeStore(list) {
+  await mkdir(DATA_DIR, { recursive: true });
+  await writeFile(STORE_FILE, JSON.stringify(list, null, 2), "utf8");
+}
+
+// ---------- row <-> entry mapping ----------
+function rowToEntry(row) {
+  return {
+    id: row.id,
+    url: row.url,
+    riskScore: row.risk_score,
+    riskLevel: row.risk_level,
+    characteristics: row.characteristics || [],
+    recommendations: row.recommendations || [],
+    analyzedAt: row.analyzed_at,
+  };
+}
+
+// ---------- public API (all scoped to one user) ----------
+export async function listAnalyses(userId) {
+  if (supabase) {
+    const { data, error } = await supabase
+      .from("url_analysis")
+      .select("*")
+      .eq("user_id", userId)
+      .order("analyzed_at", { ascending: false });
+    if (error) throw new Error(error.message);
+    return data.map(rowToEntry);
+  }
+  return (await readStore()).filter((entry) => entry.userId === userId);
+}
+
+export async function saveAnalysis(entry, userId) {
+  if (supabase) {
+    const { data, error } = await supabase
+      .from("url_analysis")
+      .insert({
+        user_id: userId,
+        url: entry.url,
+        risk_score: entry.riskScore,
+        risk_level: entry.riskLevel,
+        characteristics: entry.characteristics,
+        recommendations: entry.recommendations,
+        analyzed_at: entry.analyzedAt,
+      })
+      .select()
+      .single();
+    if (error) throw new Error(error.message);
+    return rowToEntry(data);
+  }
+  const list = await readStore();
+  const record = { ...entry, id: crypto.randomUUID(), userId };
+  list.unshift(record);
+  await writeStore(list);
+  return record;
+}
+
+export async function removeAnalysis(id, userId) {
+  if (supabase) {
+    const { data, error } = await supabase
+      .from("url_analysis")
+      .delete()
+      .eq("id", id)
+      .eq("user_id", userId)
+      .select();
+    if (error) throw new Error(error.message);
+    return data.length > 0;
+  }
+  const list = await readStore();
+  const next = list.filter((entry) => !(entry.id === id && entry.userId === userId));
+  if (next.length === list.length) return false;
+  await writeStore(next);
+  return true;
+}
+
+export async function clearAnalyses(userId) {
+  if (supabase) {
+    const { error } = await supabase.from("url_analysis").delete().eq("user_id", userId);
+    if (error) throw new Error(error.message);
+    return;
+  }
+  await writeStore((await readStore()).filter((entry) => entry.userId !== userId));
+}
+````
+
+---
+
+## Backend — src/history.js (local JSON storage)
+
+File: `frontend\backend\src\history.js`
+
+````javascript
+// ---------------------------------------------------------------------------
+// History storage — a simple durable JSON file (no external database needed).
+// data/history.json lives next to the backend folder and survives restarts.
+// ---------------------------------------------------------------------------
+
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DATA_DIR = path.join(__dirname, "..", "data");
+const DATA_FILE = path.join(DATA_DIR, "history.json");
+
+async function ensureDataDir() {
+  await mkdir(DATA_DIR, { recursive: true });
+}
+
+async function writeHistory(list) {
+  await ensureDataDir();
+  await writeFile(DATA_FILE, JSON.stringify(list, null, 2), "utf8");
+}
+
+/** Read all analyses, newest first. Missing or corrupt file → empty list. */
+export async function readHistory() {
+  try {
+    const raw = await readFile(DATA_FILE, "utf8");
+    const list = JSON.parse(raw);
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Store one analysis result and return it enriched with an id. */
+export async function addAnalysis(result) {
+  const list = await readHistory();
+  const entry = { id: crypto.randomUUID(), ...result };
+  list.unshift(entry); // newest first
+  await writeHistory(list);
+  return entry;
+}
+
+/** Delete a single entry by id. Returns true when something was removed. */
+export async function deleteAnalysis(id) {
+  const list = await readHistory();
+  const next = list.filter((entry) => entry.id !== id);
+  if (next.length === list.length) return false;
+  await writeHistory(next);
+  return true;
+}
+
+/** Remove every entry. */
+export async function clearAllAnalyses() {
+  await writeHistory([]);
+}
+````
+
+---
+
+## Database — schema.sql (run in Supabase SQL Editor: Users + URL_Analysis tables)
+
+File: `frontend\backend\schema.sql`
+
+````sql
+-- ---------------------------------------------------------------------------
+-- PhishGuard — Phase 3: Database Integration (Supabase / PostgreSQL)
+-- Run this once in the Supabase SQL Editor (Dashboard → SQL Editor → New query).
+-- ---------------------------------------------------------------------------
+
+-- Users table (profile rows kept in sync with Supabase Auth's auth.users)
+create table if not exists public.users (
+  id          uuid primary key references auth.users (id) on delete cascade,
+  email       text not null,
+  created_at  timestamptz not null default now()
+);
+
+-- URL_Analysis table — one row per scan, owned by the user who ran it
+create table if not exists public.url_analysis (
+  id              uuid primary key default gen_random_uuid(),
+  user_id         uuid not null references public.users (id) on delete cascade,
+  url             text not null,
+  risk_score      integer not null check (risk_score between 0 and 100),
+  risk_level      text not null check (risk_level in ('low', 'medium', 'high')),
+  characteristics jsonb not null default '[]'::jsonb,
+  recommendations jsonb not null default '[]'::jsonb,
+  analyzed_at     timestamptz not null default now()
+);
+
+create index if not exists url_analysis_user_idx on public.url_analysis (user_id, analyzed_at desc);
+
+-- Automatically create a matching public.users row whenever someone registers
+create or replace function public.handle_new_user()
+returns trigger
+language plpgsql
+security definer
+as $$
+begin
+  insert into public.users (id, email)
+  values (new.id, new.email)
+  on conflict (id) do nothing;
+  return new;
+end;
+$$;
+
+drop trigger if exists on_auth_user_created on auth.users;
+create trigger on_auth_user_created
+  after insert on auth.users
+  for each row execute function public.handle_new_user();
+
+-- Row Level Security: users can only ever see their own scan records
+alter table public.users enable row level security;
+alter table public.url_analysis enable row level security;
+
+drop policy if exists "users read own profile" on public.users;
+create policy "users read own profile" on public.users
+  for select using (auth.uid() = id);
+
+drop policy if exists "users manage own analyses" on public.url_analysis;
+create policy "users manage own analyses" on public.url_analysis
+  for all using (auth.uid() = user_id) with check (auth.uid() = user_id);
+````
+
+---
+
+## Backend — .env.example (Supabase credentials)
+
+File: `frontend\backend\.env.example`
+
+````ini
+# Copy this file to .env and fill in your Supabase project credentials.
+# Dashboard -> Project Settings -> API
+# Without these, PhishGuard runs in local file mode (still fully functional).
+
+SUPABASE_URL=https://YOUR-PROJECT.supabase.co
+SUPABASE_ANON_KEY=your-anon-public-key
+SUPABASE_SERVICE_ROLE_KEY=your-service-role-key
+PORT=5000
+````
+
+---
+
+## Frontend — package.json
+
+File: `frontend\package.json`
+
+````json
+{
+  "name": "phishguard-frontend",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.3.4",
+    "vite": "^5.4.11"
+  }
+}
+````
+
+---
+
+## Frontend — vite.config.js (dev server + API proxy)
+
+File: `frontend\vite.config.js`
+
+````javascript
+import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
+
+// The dev server proxies /api requests to the Node.js backend so the
+// frontend code can simply call fetch("/api/...") with no CORS setup.
+export default defineConfig({
+  plugins: [react()],
+  server: {
+    port: 3000,
+    proxy: {
+      "/api": {
+        target: "http://localhost:5000",
+        changeOrigin: true,
+      },
+    },
+  },
+});
+````
+
+---
+
+## Frontend — index.html
+
+File: `frontend\index.html`
+
+````html
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="description" content="PhishGuard — analyze any URL for phishing risk with a 0-100 risk score and suspicious characteristic detection." />
+    <title>PhishGuard — Phishing URL Risk Analyzer</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%232563eb' d='M12 2l8 3v6c0 5.25-3.4 9.74-8 11-4.6-1.26-8-5.75-8-11V5l8-3z'/%3E%3C/svg%3E" />
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>
+````
+
+---
+
+## Frontend — src/main.jsx
+
+File: `frontend\src\main.jsx`
+
+````jsx
+import React from "react";
+import ReactDOM from "react-dom/client";
+import App from "./App.jsx";
+import "./styles.css";
+
+ReactDOM.createRoot(document.getElementById("root")).render(
+  <React.StrictMode>
+    <App />
+  </React.StrictMode>
+);
+````
+
+---
+
+## Frontend — src/App.jsx (auth gate + dashboard)
+
+File: `frontend\src\App.jsx`
+
+````jsx
+import { useCallback, useEffect, useState } from "react";
+import Header from "./components/Header.jsx";
+import StatsBar from "./components/StatsBar.jsx";
+import UrlAnalyzer from "./components/UrlAnalyzer.jsx";
+import ResultPanel from "./components/ResultPanel.jsx";
+import CharacteristicsList from "./components/CharacteristicsList.jsx";
+import HistoryTable from "./components/HistoryTable.jsx";
+import AuthPage from "./components/AuthPage.jsx";
+import {
+  analyzeUrl,
+  clearHistory,
+  clearToken,
+  deleteHistoryItem,
+  getCurrentUser,
+  getToken,
+  login,
+  logout,
+  register,
+  validateAndNormalizeUrl,
+} from "./api.js";
+
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [history, setHistory] = useState([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [clearing, setClearing] = useState(false);
+  const [analysis, setAnalysis] = useState(null);
+  const [analyzing, setAnalyzing] = useState(false);
+  const [error, setError] = useState("");
+
+  // Phase 4 — restore the session on startup.
+  useEffect(() => {
+    (async () => {
+      if (!getToken()) {
+        setAuthLoading(false);
+        return;
+      }
+      try {
+        const me = await getCurrentUser();
+        setUser(me);
+      } catch {
+        clearToken();
+      } finally {
+        setAuthLoading(false);
+      }
+    })();
+  }, []);
+
+  const refreshHistory = useCallback(async () => {
+    try {
+      const data = await getHistory();
+      setHistory(Array.isArray(data) ? data : []);
+    } catch (err) {
+      if (!getToken()) setUser(null); // 401 — session was cleared
+      console.error("Failed to load history:", err);
+    } finally {
+      setHistoryLoading(false);
+    }
+  }, []);
+
+  // Load history whenever a user logs in.
+  useEffect(() => {
+    if (user) {
+      setHistoryLoading(true);
+      refreshHistory();
+    }
+  }, [user, refreshHistory]);
+
+  const handleAuth = (session) => {
+    setUser(session.user);
+    setAnalysis(null);
+    setHistory([]);
+  };
+
+  const handleLogout = async () => {
+    await logout();
+    clearToken();
+    setUser(null);
+    setHistory([]);
+    setAnalysis(null);
+    setError("");
+  };
+
+  const handleAnalyze = async (rawUrl) => {
+    setError("");
+
+    let normalized;
+    try {
+      normalized = validateAndNormalizeUrl(rawUrl);
+    } catch (err) {
+      setError(err.message);
+      return;
+    }
+
+    setAnalyzing(true);
+    try {
+      const result = await analyzeUrl(normalized);
+      setAnalysis(result);
+      await refreshHistory();
+    } catch (err) {
+      if (!getToken()) setUser(null);
+      setError(err.message);
+    } finally {
+      setAnalyzing(false);
+    }
+  };
+
+  const handleClearHistory = async () => {
+    if (!window.confirm("Clear your entire analysis history?")) return;
+    setClearing(true);
+    try {
+      await clearHistory();
+      setHistory([]);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setClearing(false);
+    }
+  };
+
+  const handleDeleteHistory = async (id) => {
+    if (!window.confirm("Delete this analysis from history?")) return;
+    try {
+      await deleteHistoryItem(id);
+      await refreshHistory();
+    } catch (err) {
+      setError(err.message);
+    }
+  };
+
+  if (authLoading) {
+    return (
+      <div className="auth-loading">
+        <p>Loading PhishGuard…</p>
+      </div>
+    );
+  }
+
+  // Phase 4 — the dashboard is a protected route.
+  if (!user) {
+    return <AuthPage onAuth={handleAuth} />;
+  }
+
+  return (
+    <div className="app">
+      <Header user={user} onLogout={handleLogout} />
+      <main className="container">
+        <StatsBar history={history} loading={historyLoading} />
+
+        <UrlAnalyzer onAnalyze={handleAnalyze} analyzing={analyzing} error={error} />
+
+        <section className="result-grid">
+          <ResultPanel analysis={analysis} />
+          <CharacteristicsList
+            characteristics={analysis?.characteristics ?? []}
+            hasAnalysis={Boolean(analysis)}
+          />
+        </section>
+
+        <HistoryTable
+          history={history}
+          loading={historyLoading}
+          clearing={clearing}
+          onReanalyze={handleAnalyze}
+          onDelete={handleDeleteHistory}
+          onClear={handleClearHistory}
+        />
+      </main>
+      <footer className="site-footer">
+        <div className="container">
+          PhishGuard · Heuristic phishing URL risk analysis · For educational and
+          defensive security use
+        </div>
+      </footer>
+    </div>
+  );
+}
+````
+
+---
+
+## Frontend — src/api.js (API client with token handling)
+
+File: `frontend\src\api.js`
+
+````javascript
+// ---------------------------------------------------------------------------
+// PhishGuard API client.
+// All analysis happens on the Node.js backend — the frontend never fakes a
+// result. The JWT (Supabase, or a local session token) is attached to every
+// protected request; a 401 clears the session and forces a new login.
+// ---------------------------------------------------------------------------
+
+const API_BASE = "/api";
+const TOKEN_KEY = "phishguard_token";
+
+export const getToken = () => localStorage.getItem(TOKEN_KEY);
+export const setToken = (token) => localStorage.setItem(TOKEN_KEY, token);
+export const clearToken = () => localStorage.removeItem(TOKEN_KEY);
+
+async function request(path, options = {}) {
+  const headers = { "Content-Type": "application/json" };
+  const token = getToken();
+  if (token) headers.Authorization = "Bearer " + token;
+
+  let res;
+  try {
+    res = await fetch(API_BASE + path, { headers, ...options });
+  } catch (err) {
+    if (err instanceof TypeError) {
+      throw new Error(
+        "Cannot reach the PhishGuard backend. Make sure the Node.js server is running on port 5000."
+      );
+    }
+    throw err;
+  }
+
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401) {
+    clearToken();
+    throw new Error(data.error || "Your session has expired. Please log in again.");
+  }
+  if (!res.ok) {
+    throw new Error(data.error || "Request failed with status " + res.status + ".");
+  }
+  return data;
+}
+
+// ---------- Phase 4: authentication ----------
+export const register = (email, password) =>
+  request("/auth/register", { method: "POST", body: JSON.stringify({ email, password }) });
+
+export const login = (email, password) =>
+  request("/auth/login", { method: "POST", body: JSON.stringify({ email, password }) });
+
+export const getCurrentUser = () => request("/auth/me");
+
+export const logout = () =>
+  request("/auth/logout", { method: "POST" }).catch(() => {});
+
+// ---------- Phase 2: analysis ----------
+/** POST /api/analyze — runs the real heuristic analysis on the backend. */
+export const analyzeUrl = (url) =>
+  request("/analyze", { method: "POST", body: JSON.stringify({ url }) });
+
+// ---------- Phase 3: history (scoped to the logged-in user) ----------
+export const getHistory = () => request("/history");
+export const clearHistory = () => request("/history", { method: "DELETE" });
+export const deleteHistoryItem = (id) => request("/history/" + id, { method: "DELETE" });
+
+/**
+ * Basic client-side sanity check so obvious typos never hit the server.
+ * Returns the normalized absolute URL, or throws with a friendly message.
+ */
+export function validateAndNormalizeUrl(input) {
+  const value = (input || "").trim();
+  if (!value) throw new Error("Please enter a URL to analyze.");
+
+  let candidate = value;
+  if (!/^https?:\/\//i.test(candidate)) candidate = "http://" + candidate;
+
+  let parsed;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw new Error("That doesn't look like a valid URL. Example: http://example.com/login");
+  }
+
+  const host = parsed.hostname;
+  if (!host || (host !== "localhost" && !host.includes("."))) {
+    throw new Error("Enter a full domain, e.g. http://example.com/login");
+  }
+
+  return parsed.href;
+}
+````
+
+---
+
+## Frontend — src/styles.css (white theme, responsive)
+
+File: `frontend\src\styles.css`
+
+````css
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+:root {
+  --bg: #f6f8fb;
+  --surface: #ffffff;
+  --border: #e4e9f0;
+  --text: #0f172a;
+  --muted: #64748b;
+  --primary: #2563eb;
+  --primary-dark: #1e40af;
+  --low: #16a34a;
+  --low-bg: #ecfdf5;
+  --medium: #b45309;
+  --medium-bg: #fffbeb;
+  --high: #dc2626;
+  --high-bg: #fef2f2;
+  --radius: 14px;
+  --shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
+}
+
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+    "Helvetica Neue", Arial, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  -webkit-font-smoothing: antialiased;
+}
+
+.app {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.container {
+  width: min(1100px, 100% - 2.5rem);
+  margin: 0 auto;
+  padding: 1.5rem 0 2.5rem;
+  flex: 1;
+}
+
+/* ---------- Header ---------- */
+.site-header {
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+
+.site-header .container {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 1rem 0;
+}
+
+.logo {
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  background: #eff6ff;
+  display: grid;
+  place-items: center;
+  color: var(--primary);
+  flex-shrink: 0;
+}
+
+.logo svg {
+  width: 22px;
+  height: 22px;
+}
+
+.brand h1 {
+  font-size: 1.15rem;
+  letter-spacing: -0.01em;
+}
+
+.brand p {
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.header-tag {
+  margin-left: auto;
+  font-size: 0.75rem;
+  color: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 0.3rem 0.75rem;
+  background: var(--bg);
+  white-space: nowrap;
+}
+
+/* ---------- Cards ---------- */
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  padding: 1.5rem;
+}
+
+.card-title {
+  font-size: 1.05rem;
+  margin-bottom: 0.25rem;
+}
+
+.card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.card-head h3 {
+  font-size: 1rem;
+}
+
+.muted {
+  color: var(--muted);
+  font-size: 0.875rem;
+  line-height: 1.5;
+}
+
+/* ---------- Stats ---------- */
+.stats-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 1rem;
+  margin-bottom: 1.25rem;
+}
+
+.stat-card {
+  padding: 1.1rem 1.25rem;
+}
+
+.stat-label {
+  display: block;
+  font-size: 0.72rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+
+.stat-value {
+  display: block;
+  font-size: 1.5rem;
+  font-weight: 700;
+  margin-top: 0.35rem;
+}
+
+/* ---------- Analyzer ---------- */
+.analyzer-card {
+  margin-bottom: 1.25rem;
+}
+
+.analyzer-form {
+  display: flex;
+  gap: 0.75rem;
+  margin-top: 1rem;
+}
+
+.analyzer-form input {
+  flex: 1;
+  min-width: 0;
+  padding: 0.8rem 1rem;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  font-size: 0.95rem;
+  font-family: inherit;
+  color: var(--text);
+  outline: none;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.analyzer-form input::placeholder {
+  color: #94a3b8;
+}
+
+.analyzer-form input:focus {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
+}
+
+/* ---------- Buttons ---------- */
+.btn {
+  border: none;
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 0.9rem;
+  font-weight: 600;
+  border-radius: 10px;
+  padding: 0.8rem 1.5rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.btn-primary {
+  background: var(--primary);
+  color: #ffffff;
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: var(--primary-dark);
+}
+
+.btn-ghost {
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--muted);
+  padding: 0.45rem 0.9rem;
+  font-size: 0.8rem;
+}
+
+.btn-ghost:hover:not(:disabled) {
+  background: var(--bg);
+}
+
+.btn-small {
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--text);
+  padding: 0.3rem 0.65rem;
+  font-size: 0.75rem;
+  font-weight: 500;
+}
+
+.btn-small:hover:not(:disabled) {
+  background: var(--bg);
+}
+
+.btn-danger-ghost:hover:not(:disabled) {
+  color: var(--high);
+  border-color: #fecaca;
+  background: var(--high-bg);
+}
+
+.spinner {
+  width: 14px;
+  height: 14px;
+  border: 2px solid rgba(255, 255, 255, 0.4);
+  border-top-color: #ffffff;
+  border-radius: 50%;
+  animation: spin 0.7s linear infinite;
+  display: inline-block;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.error-box {
+  margin-top: 0.9rem;
+  background: var(--high-bg);
+  border: 1px solid #fecaca;
+  color: #b91c1c;
+  padding: 0.7rem 1rem;
+  border-radius: 10px;
+  font-size: 0.875rem;
+}
+
+/* ---------- Result grid ---------- */
+.result-grid {
+  display: grid;
+  grid-template-columns: 380px 1fr;
+  gap: 1.25rem;
+  align-items: stretch;
+}
+
+.result-panel {
+  display: flex;
+  flex-direction: column;
+}
+
+.result-panel.empty {
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  border-style: dashed;
+  color: var(--muted);
+  box-shadow: none;
+}
+
+.result-panel.empty svg {
+  width: 44px;
+  height: 44px;
+  color: #cbd5e1;
+  margin-bottom: 0.75rem;
+}
+
+.result-panel.empty h3 {
+  color: var(--text);
+  font-size: 1rem;
+  margin-bottom: 0.35rem;
+}
+
+.result-panel.empty p {
+  font-size: 0.875rem;
+  max-width: 300px;
+  line-height: 1.5;
+}
+
+.result-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.result-head h3 {
+  font-size: 1rem;
+}
+
+/* ---------- Gauge ---------- */
+.gauge-wrap {
+  position: relative;
+  width: 190px;
+  margin: 1.25rem auto;
+}
+
+.gauge {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.gauge-track {
+  fill: none;
+  stroke: #eef2f7;
+  stroke-width: 13;
+}
+
+.gauge-value {
+  fill: none;
+  stroke-width: 13;
+  stroke-linecap: round;
+  transition: stroke-dashoffset 0.9s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.gauge-center {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+
+.gauge-score {
+  font-size: 2.4rem;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+}
+
+.gauge-sub {
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+
+.result-meta {
+  border-top: 1px solid var(--border);
+  padding-top: 1rem;
+  margin-top: auto;
+}
+
+.result-url {
+  font-size: 0.9rem;
+  font-weight: 600;
+  word-break: break-all;
+}
+
+.result-time {
+  font-size: 0.78rem;
+  color: var(--muted);
+  margin-top: 0.3rem;
+}
+
+.result-summary {
+  margin-top: 0.9rem;
+  font-size: 0.875rem;
+  line-height: 1.5;
+  padding: 0.7rem 0.9rem;
+  border-radius: 10px;
+}
+
+.result-summary.low {
+  background: var(--low-bg);
+  color: #166534;
+}
+
+.result-summary.medium {
+  background: var(--medium-bg);
+  color: #92400e;
+}
+
+.result-summary.high {
+  background: var(--high-bg);
+  color: #991b1b;
+}
+
+/* ---------- Badges ---------- */
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  padding: 0.25rem 0.65rem;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.badge::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.badge-low {
+  background: var(--low-bg);
+  color: var(--low);
+}
+
+.badge-medium {
+  background: var(--medium-bg);
+  color: var(--medium);
+}
+
+.badge-high {
+  background: var(--high-bg);
+  color: var(--high);
+}
+
+.count-chip {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--primary);
+  background: #eff6ff;
+  border-radius: 999px;
+  padding: 0.25rem 0.65rem;
+  white-space: nowrap;
+}
+
+/* ---------- Characteristics ---------- */
+.char-list {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  margin-top: 1rem;
+}
+
+.char-item {
+  display: flex;
+  gap: 0.85rem;
+  padding: 0.9rem 1rem;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #fcfdfe;
+}
+
+.char-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  margin-top: 0.45rem;
+  flex-shrink: 0;
+}
+
+.severity-high .char-dot { background: var(--high); }
+.severity-medium .char-dot { background: var(--medium); }
+.severity-low .char-dot { background: var(--low); }
+.severity-info .char-dot { background: var(--primary); }
+
+.char-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.char-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 0.5rem;
+}
+
+.char-head h4 {
+  font-size: 0.9rem;
+}
+
+.char-points {
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: var(--high);
+  background: var(--high-bg);
+  padding: 0.15rem 0.5rem;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.char-item p {
+  font-size: 0.82rem;
+  color: var(--muted);
+  margin-top: 0.25rem;
+  line-height: 1.45;
+}
+
+.char-empty {
+  text-align: center;
+  padding: 2rem 1rem;
+  color: var(--muted);
+  font-size: 0.875rem;
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  margin-top: 1rem;
+}
+
+.char-empty.ok {
+  color: #166534;
+  background: var(--low-bg);
+  border: 1px solid #bbf7d0;
+}
+
+/* ---------- History ---------- */
+.history-card {
+  margin-top: 1.25rem;
+}
+
+.history-note {
+  margin-top: 1rem;
+}
+
+.table-scroll {
+  overflow-x: auto;
+  margin-top: 1rem;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.875rem;
+}
+
+th {
+  text-align: left;
+  font-size: 0.72rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+  padding: 0.6rem 0.75rem;
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+td {
+  padding: 0.75rem;
+  border-bottom: 1px solid #f1f5f9;
+  vertical-align: middle;
+}
+
+tbody tr:hover {
+  background: #f8fafc;
+}
+
+tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.cell-url {
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.cell-score {
+  font-weight: 700;
+}
+
+.cell-time {
+  color: var(--muted);
+  white-space: nowrap;
+  font-size: 0.8rem;
+}
+
+.cell-actions {
+  white-space: nowrap;
+  text-align: right;
+}
+
+.cell-actions .btn + .btn {
+  margin-left: 0.4rem;
+}
+
+.empty-state {
+  text-align: center;
+  color: var(--muted);
+  padding: 2rem 1rem;
+  font-size: 0.9rem;
+}
+
+/* ---------- Footer ---------- */
+.site-footer {
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.site-footer .container {
+  padding: 1rem 0;
+  text-align: center;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+/* ---------- Responsive ---------- */
+@media (max-width: 900px) {
+  .result-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .stats-grid {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}
+
+@media (max-width: 560px) {
+  .analyzer-form {
+    flex-direction: column;
+  }
+
+  .analyzer-form .btn {
+    width: 100%;
+  }
+
+  .header-tag {
+    display: none;
+  }
+
+  .cell-actions .btn + .btn {
+    margin-left: 0.25rem;
+  }
+
+  .user-area .user-email {
+    display: none;
+  }
+}
+
+/* ---------- Auth page (Phase 4) ---------- */
+.auth-page {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1.5rem;
+}
+
+.auth-card {
+  width: 100%;
+  max-width: 400px;
+  text-align: center;
+  padding: 2.25rem 2rem;
+}
+
+.auth-logo {
+  width: 52px;
+  height: 52px;
+  border-radius: 14px;
+  background: #eff6ff;
+  color: var(--primary);
+  display: grid;
+  place-items: center;
+  margin: 0 auto 1rem;
+}
+
+.auth-logo svg {
+  width: 28px;
+  height: 28px;
+}
+
+.auth-card h1 {
+  font-size: 1.4rem;
+  letter-spacing: -0.01em;
+}
+
+.auth-subtitle {
+  font-size: 0.85rem;
+  color: var(--muted);
+  margin-top: 0.2rem;
+}
+
+.auth-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.35rem;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.3rem;
+  margin: 1.5rem 0 1.25rem;
+}
+
+.auth-tabs button {
+  border: none;
+  background: transparent;
+  font-family: inherit;
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--muted);
+  padding: 0.5rem;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.auth-tabs button.active {
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow);
+}
+
+.auth-form {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  text-align: left;
+}
+
+.auth-form label {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--text);
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.auth-form input {
+  padding: 0.75rem 0.9rem;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  font-size: 0.92rem;
+  font-family: inherit;
+  color: var(--text);
+  outline: none;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.auth-form input:focus {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
+}
+
+.notice-box {
+  background: var(--low-bg);
+  border: 1px solid #bbf7d0;
+  color: #166534;
+  padding: 0.7rem 1rem;
+  border-radius: 10px;
+  font-size: 0.85rem;
+}
+
+.auth-footnote {
+  margin-top: 1.25rem;
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+
+.auth-loading {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+/* ---------- Header user area (Phase 4) ---------- */
+.user-area {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.user-email {
+  font-size: 0.82rem;
+  color: var(--muted);
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---------- Recommendations (Phase 2) ---------- */
+.recommendations {
+  margin-top: 1rem;
+  background: #f8fafc;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.9rem 1rem;
+}
+
+.recommendations h4 {
+  font-size: 0.8rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+  margin-bottom: 0.5rem;
+}
+
+.recommendations ul {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.recommendations li {
+  position: relative;
+  padding-left: 1.15rem;
+  font-size: 0.85rem;
+  line-height: 1.45;
+  color: var(--text);
+}
+
+.recommendations li::before {
+  content: "\2192";
+  position: absolute;
+  left: 0;
+  color: var(--primary);
+  font-weight: 700;
+}
+````
+
+---
+
+## Frontend — src/components/AuthPage.jsx (login/register)
+
+File: `frontend\src\components\AuthPage.jsx`
+
+````jsx
+import { useState } from "react";
+
+export default function AuthPage({ onAuth }) {
+  const [mode, setMode] = useState("login");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+
+  const switchMode = (next) => {
+    setMode(next);
+    setError("");
+    setNotice("");
+  };
+
+  const handleSubmit = async (event) => {
+    event.preventDefault();
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const result =
+        mode === "login"
+          ? await login(email, password)
+          : await register(email, password);
+
+      if (result.needsConfirmation) {
+        setNotice("Account created. Check your inbox to confirm your email, then log in.");
+        setMode("login");
+      } else {
+        onAuth(result);
+      }
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="auth-page">
+      <div className="auth-card card">
+        <div className="auth-logo">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path
+              fill="currentColor"
+              d="M12 2l8 3v6c0 5.25-3.4 9.74-8 11-4.6-1.26-8-5.75-8-11V5l8-3z"
+            />
+          </svg>
+        </div>
+        <h1>PhishGuard</h1>
+        <p className="auth-subtitle">Phishing URL Risk Analyzer</p>
+
+        <div className="auth-tabs" role="tablist">
+          <button
+            type="button"
+            className={mode === "login" ? "active" : ""}
+            onClick={() => switchMode("login")}
+          >
+            Log in
+          </button>
+          <button
+            type="button"
+            className={mode === "register" ? "active" : ""}
+            onClick={() => switchMode("register")}
+          >
+            Register
+          </button>
+        </div>
+
+        <form onSubmit={handleSubmit} className="auth-form">
+          <label>
+            Email
+            <input
+              type="email"
+              required
+              autoComplete="email"
+              placeholder="you@example.com"
+              value={email}
+              onChange={(event) => setEmail(event.target.value)}
+            />
+          </label>
+          <label>
+            Password
+            <input
+              type="password"
+              required
+              minLength={6}
+              autoComplete={mode === "login" ? "current-password" : "new-password"}
+              placeholder="At least 6 characters"
+              value={password}
+              onChange={(event) => setPassword(event.target.value)}
+            />
+          </label>
+
+          {error && <div className="error-box" role="alert">{error}</div>}
+          {notice && <div className="notice-box" role="status">{notice}</div>}
+
+          <button type="submit" className="btn btn-primary" disabled={busy}>
+            {busy ? "Please wait…" : mode === "login" ? "Log in" : "Create account"}
+          </button>
+        </form>
+
+        <p className="auth-footnote">
+          Your scan history is private and only visible to your account.
+        </p>
+      </div>
+    </div>
+  );
+}
+````
+
+---
+
+## Frontend — src/components/Header.jsx
+
+File: `frontend\src\components\Header.jsx`
+
+````jsx
+export default function Header({ user, onLogout }) {
+  return (
+    <header className="site-header">
+      <div className="container">
+        <div className="logo">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path
+              fill="currentColor"
+              d="M12 2l8 3v6c0 5.25-3.4 9.74-8 11-4.6-1.26-8-5.75-8-11V5l8-3z"
+            />
+          </svg>
+        </div>
+        <div className="brand">
+          <h1>PhishGuard</h1>
+          <p>Phishing URL Risk Analyzer</p>
+        </div>
+        {user ? (
+          <div className="user-area">
+            <span className="user-email" title={user.email}>{user.email}</span>
+            <button className="btn btn-ghost" onClick={onLogout}>
+              Log out
+            </button>
+          </div>
+        ) : (
+          <span className="header-tag">Heuristic Analysis Engine</span>
+        )}
+      </div>
+    </header>
+  );
+}
+````
+
+---
+
+## Frontend — src/components/StatsBar.jsx
+
+File: `frontend\src\components\StatsBar.jsx`
+
+````jsx
+export default function StatsBar({ history, loading }) {
+  const total = history.length;
+  const highRisk = history.filter((h) => h.riskLevel === "high").length;
+  const avgScore = total
+    ? Math.round(history.reduce((sum, h) => sum + (Number(h.riskScore) || 0), 0) / total)
+    : null;
+  const lastScan = total ? new Date(history[0].analyzedAt).toLocaleDateString() : null;
+
+  const cards = [
+    { label: "Total Scans", value: loading ? "…" : String(total) },
+    { label: "High Risk Found", value: loading ? "…" : String(highRisk) },
+    { label: "Average Score", value: loading ? "…" : avgScore === null ? "—" : avgScore + "/100" },
+    { label: "Last Scan", value: loading ? "…" : lastScan ?? "—" },
+  ];
+
+  return (
+    <div className="stats-grid">
+      {cards.map((card) => (
+        <div className="card stat-card" key={card.label}>
+          <span className="stat-label">{card.label}</span>
+          <span className="stat-value">{card.value}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+````
+
+---
+
+## Frontend — src/components/UrlAnalyzer.jsx
+
+File: `frontend\src\components\UrlAnalyzer.jsx`
+
+````jsx
+import { useState } from "react";
+
+export default function UrlAnalyzer({ onAnalyze, analyzing, error }) {
+  const [url, setUrl] = useState("");
+
+  const handleSubmit = (event) => {
+    event.preventDefault();
+    if (!analyzing) onAnalyze(url);
+  };
+
+  return (
+    <section className="card analyzer-card">
+      <h2 className="card-title">Analyze a URL</h2>
+      <p className="muted">
+        Enter any website URL. PhishGuard inspects its structure and characteristics
+        and returns a phishing risk score from 0 (safe) to 100 (dangerous).
+      </p>
+
+      <form className="analyzer-form" onSubmit={handleSubmit}>
+        <input
+          type="text"
+          inputMode="url"
+          autoComplete="off"
+          spellCheck="false"
+          placeholder="e.g. http://secure-login.example.com/verify-account"
+          value={url}
+          onChange={(event) => setUrl(event.target.value)}
+          aria-label="URL to analyze"
+        />
+        <button type="submit" className="btn btn-primary" disabled={analyzing || !url.trim()}>
+          {analyzing ? (
+            <>
+              <span className="spinner" aria-hidden="true" /> Analyzing…
+            </>
+          ) : (
+            "Analyze"
+          )}
+        </button>
+      </form>
+
+      {error && (
+        <div className="error-box" role="alert">
+          {error}
+        </div>
+      )}
+    </section>
+  );
+}
+````
+
+---
+
+## Frontend — src/components/ResultPanel.jsx (score gauge + recommendations)
+
+File: `frontend\src\components\ResultPanel.jsx`
+
+````jsx
+import RiskGauge from "./RiskGauge.jsx";
+import RiskBadge from "./RiskBadge.jsx";
+
+const SUMMARIES = {
+  low: "This URL shows few or no phishing indicators. It is unlikely to be dangerous, but always stay cautious with personal data.",
+  medium: "This URL shows several suspicious characteristics. Review the findings below before trusting it with any information.",
+  high: "This URL shows strong signs of phishing. Do not visit it and never enter credentials or personal information.",
+};
+
+export default function ResultPanel({ analysis }) {
+  if (!analysis) {
+    return (
+      <div className="card result-panel empty">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path
+            fill="currentColor"
+            d="M12 2l8 3v6c0 5.25-3.4 9.74-8 11-4.6-1.26-8-5.75-8-11V5l8-3z"
+          />
+        </svg>
+        <h3>No analysis yet</h3>
+        <p>
+          Enter a URL above and press <strong>Analyze</strong> to see its risk
+          score, risk level and suspicious characteristics.
+        </p>
+      </div>
+    );
+  }
+
+  const level = analysis.riskLevel;
+
+  return (
+    <div className="card result-panel">
+      <div className="result-head">
+        <h3>Analysis Result</h3>
+        <RiskBadge level={level} />
+      </div>
+
+      <RiskGauge score={analysis.riskScore} level={level} />
+
+      <div className="result-meta">
+        <p className="result-url" title={analysis.url}>{analysis.url}</p>
+        <p className="result-time">
+          Analyzed {new Date(analysis.analyzedAt).toLocaleString()}
+        </p>
+      </div>
+
+      <p className={"result-summary " + level}>
+        {SUMMARIES[level] || SUMMARIES.medium}
+      </p>
+
+      {Array.isArray(analysis.recommendations) && analysis.recommendations.length > 0 && (
+        <div className="recommendations">
+          <h4>Recommendations</h4>
+          <ul>
+            {analysis.recommendations.map((rec, index) => (
+              <li key={index}>{rec}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
+  );
+}
+````
+
+---
+
+## Frontend — src/components/RiskGauge.jsx
+
+File: `frontend\src\components\RiskGauge.jsx`
+
+````jsx
+const RADIUS = 70;
+const CIRCUMFERENCE = 2 * Math.PI * RADIUS;
+
+const LEVEL_COLORS = {
+  low: "#16a34a",
+  medium: "#d97706",
+  high: "#dc2626",
+};
+
+export default function RiskGauge({ score, level }) {
+  const clamped = Math.max(0, Math.min(100, Number(score) || 0));
+  const offset = CIRCUMFERENCE * (1 - clamped / 100);
+  const color = LEVEL_COLORS[level] || "#2563eb";
+
+  return (
+    <div className="gauge-wrap">
+      <svg
+        viewBox="0 0 180 180"
+        className="gauge"
+        role="img"
+        aria-label={"Risk score " + clamped + " out of 100"}
+      >
+        <circle className="gauge-track" cx="90" cy="90" r={RADIUS} />
+        <circle
+          className="gauge-value"
+          cx="90"
+          cy="90"
+          r={RADIUS}
+          stroke={color}
+          strokeDasharray={CIRCUMFERENCE}
+          strokeDashoffset={offset}
+          transform="rotate(-90 90 90)"
+        />
+      </svg>
+      <div className="gauge-center">
+        <span className="gauge-score" style={{ color }}>{clamped}</span>
+        <span className="gauge-sub">out of 100</span>
+      </div>
+    </div>
+  );
+}
+````
+
+---
+
+## Frontend — src/components/RiskBadge.jsx
+
+File: `frontend\src\components\RiskBadge.jsx`
+
+````jsx
+const LABELS = {
+  low: "Low Risk",
+  medium: "Medium Risk",
+  high: "High Risk",
+};
+
+export default function RiskBadge({ level }) {
+  const key = LABELS[level] ? level : "medium";
+  return <span className={"badge badge-" + key}>{LABELS[key]}</span>;
+}
+````
+
+---
+
+## Frontend — src/components/CharacteristicsList.jsx
+
+File: `frontend\src\components\CharacteristicsList.jsx`
+
+````jsx
+export default function CharacteristicsList({ characteristics, hasAnalysis }) {
+  const count = characteristics.length;
+
+  return (
+    <div className="card characteristics-card">
+      <div className="result-head">
+        <h3>Suspicious Characteristics</h3>
+        {hasAnalysis && <span className="count-chip">{count} detected</span>}
+      </div>
+
+      {!hasAnalysis ? (
+        <div className="char-empty">
+          Characteristics detected during analysis will be listed here.
+        </div>
+      ) : count === 0 ? (
+        <div className="char-empty ok">
+          No suspicious characteristics were detected — this URL looks clean.
+        </div>
+      ) : (
+        <ul className="char-list">
+          {characteristics.map((characteristic) => (
+            <li
+              key={characteristic.id ?? characteristic.title}
+              className={"char-item severity-" + (characteristic.severity || "info")}
+            >
+              <span className="char-dot" aria-hidden="true" />
+              <div className="char-body">
+                <div className="char-head">
+                  <h4>{characteristic.title}</h4>
+                  {typeof characteristic.points === "number" && (
+                    <span className="char-points">+{characteristic.points} pts</span>
+                  )}
+                </div>
+                <p>{characteristic.description}</p>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+````
+
+---
+
+## Frontend — src/components/HistoryTable.jsx
+
+File: `frontend\src\components\HistoryTable.jsx`
+
+````jsx
+import RiskBadge from "./RiskBadge.jsx";
+
+export default function HistoryTable({
+  history,
+  loading,
+  clearing,
+  onReanalyze,
+  onDelete,
+  onClear,
+}) {
+  return (
+    <section className="card history-card">
+      <div className="card-head">
+        <h3>Analysis History</h3>
+        {history.length > 0 && (
+          <button className="btn btn-ghost" onClick={onClear} disabled={clearing}>
+            {clearing ? "Clearing…" : "Clear all"}
+          </button>
+        )}
+      </div>
+
+      {loading ? (
+        <p className="muted history-note">Loading history…</p>
+      ) : history.length === 0 ? (
+        <div className="empty-state">
+          No analyses yet. Scan a URL above and it will appear here.
+        </div>
+      ) : (
+        <div className="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>URL</th>
+                <th>Risk</th>
+                <th>Score</th>
+                <th>Findings</th>
+                <th>Analyzed</th>
+                <th aria-label="Actions" />
+              </tr>
+            </thead>
+            <tbody>
+              {history.map((row) => {
+                const findings =
+                  row.characteristicsCount ??
+                  (Array.isArray(row.characteristics) ? row.characteristics.length : 0);
+                return (
+                  <tr key={row.id}>
+                    <td className="cell-url" title={row.url}>{row.url}</td>
+                    <td><RiskBadge level={row.riskLevel} /></td>
+                    <td className="cell-score">{row.riskScore}</td>
+                    <td>{findings}</td>
+                    <td className="cell-time">
+                      {new Date(row.analyzedAt).toLocaleString()}
+                    </td>
+                    <td className="cell-actions">
+                      <button className="btn btn-small" onClick={() => onReanalyze(row.url)}>
+                        Re-analyze
+                      </button>
+                      <button
+                        className="btn btn-small btn-danger-ghost"
+                        onClick={() => onDelete(row.id)}
+                      >
+                        Delete
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  );
+}
+````
+
+---
+
